@@ -244,6 +244,7 @@ class TimeoutSession(requests.Session):
 # This session is scoped to ytmusicapi calls ONLY - it does not affect
 # Last.fm/iTunes/YouTube Data API requests elsewhere in this file.
 session = TimeoutSession()
+_proxy_probe_error = None
 if PROXY_URL:
     session.proxies.update({"http": PROXY_URL, "https": PROXY_URL})
 
@@ -256,16 +257,19 @@ if PROXY_URL:
         _probe = session.get("https://ipv4.webshare.io/", timeout=10)
         app.logger.info(f"Proxy tunnel OK - exit IP: {_probe.text.strip()}")
     except Exception as e:
+        _proxy_probe_error = e
         app.logger.warning(f"Proxy tunnel check FAILED: {type(e).__name__}: {e}")
 
     # Second probe: hit music.youtube.com directly (no ytmusicapi involved)
     # to see if the proxy<->youtube leg fails even on a bare GET, isolating
     # this from anything ytmusicapi-specific (headers, POST bodies, etc.)
-    try:
-        _yt_probe = session.get("https://music.youtube.com/", timeout=10)
-        app.logger.info(f"Proxy -> music.youtube.com OK - status {_yt_probe.status_code}")
-    except Exception as e:
-        app.logger.warning(f"Proxy -> music.youtube.com FAILED: {type(e).__name__}: {e}")
+    # Skipped when the proxy already refused us - it would only fail again.
+    if _proxy_probe_error is None:
+        try:
+            _yt_probe = session.get("https://music.youtube.com/", timeout=10)
+            app.logger.info(f"Proxy -> music.youtube.com OK - status {_yt_probe.status_code}")
+        except Exception as e:
+            app.logger.warning(f"Proxy -> music.youtube.com FAILED: {type(e).__name__}: {e}")
 
 try:
     _direct_probe = requests.get("https://music.youtube.com/", timeout=10)
@@ -299,6 +303,20 @@ _ytm_proxied = YTMusic(requests_session=session) if PROXY_URL else None
 _ytm_direct = YTMusic(requests_session=TimeoutSession())
 _ytm_state = {"proxy_down_until": 0.0, "down_until": 0.0}
 
+def _proxy_login_rejected(e):
+    return isinstance(e, requests.exceptions.ProxyError) and "407" in str(e)
+
+def stop_using_proxy(reason):
+    """A proxy that rejects our login won't start accepting it, so skip it
+    until the next restart instead of retrying (and logging) every 5 minutes."""
+    if _ytm_state["proxy_down_until"] != float("inf"):
+        app.logger.warning(f"[YTMusic] proxy {reason} - going direct until restart. "
+                           f"Remove PROXY_URL from the server's environment if it's no longer used.")
+    _ytm_state["proxy_down_until"] = float("inf")
+
+if PROXY_URL and _proxy_probe_error is not None and _proxy_login_rejected(_proxy_probe_error):
+    stop_using_proxy("rejected our login at startup (HTTP 407)")
+
 def yt_call(method, *args, **kwargs):
     """Call a ytmusicapi method via the proxy if one is configured and
     working, else directly. A dead proxy used to fail every lookup silently
@@ -322,7 +340,9 @@ def yt_call(method, *args, **kwargs):
                 app.logger.warning(f"[YTMusic] {method} raised: {type(e).__name__}: {e}")
                 return None
             last_err = e
-            if label == "proxy":
+            if label == "proxy" and _proxy_login_rejected(e):
+                stop_using_proxy("rejected our login (HTTP 407)")
+            elif label == "proxy":
                 _ytm_state["proxy_down_until"] = time.time() + YTM_BACKOFF
                 app.logger.warning(f"[YTMusic] proxy failed ({type(e).__name__}: {e}) - "
                                    f"going direct for {YTM_BACKOFF}s")
@@ -348,6 +368,20 @@ JUNK_ARTISTS = {
 }
 
 LASTFM_PRO_REQUIRED = 33  # Last.fm's error code when the key's owner has no Pro
+LASTFM_PRO_MESSAGE = "Last.fm now needs a Pro subscription to share your plays. Connect ListenBrainz instead (free)."
+# Once Last.fm refuses this server's key for want of Pro, stop asking it for
+# a while: every sync and song lookup would only get the same refusal (and a
+# log line). Checked again later in case the key's owner subscribes.
+LASTFM_RECHECK = 6 * 3600
+_lastfm_refused = {"until": 0.0}
+
+def lastfm_refusing():
+    return time.time() < _lastfm_refused["until"]
+
+def mark_lastfm_refusing():
+    if not lastfm_refusing():
+        app.logger.warning(f"Last.fm refused this server's API key (needs Pro); not asking it again for {LASTFM_RECHECK // 3600}h")
+    _lastfm_refused["until"] = time.time() + LASTFM_RECHECK
 LISTENBRAINZ_API = "https://api.listenbrainz.org/1"
 LISTENBRAINZ_PAGE = 1000  # the most ListenBrainz returns per request
 
@@ -464,6 +498,8 @@ def fetch_lastfm_scrobbles(username, from_ts=None):
         return [], "LASTFM_API_KEY is not set on the server"
     if not username:
         return [], "no Last.fm username for this account"
+    if lastfm_refusing():
+        return [], LASTFM_PRO_MESSAGE
 
     new_records = []
     error = None
@@ -493,8 +529,8 @@ def fetch_lastfm_scrobbles(username, from_ts=None):
 
             payload = resp.json()
             if payload.get("error") == LASTFM_PRO_REQUIRED:
-                error = "Last.fm now needs a Pro subscription to share your plays. Connect ListenBrainz instead (free)."
-                app.logger.warning(f"Last.fm refused '{username}': Pro required")
+                error = LASTFM_PRO_MESSAGE
+                mark_lastfm_refusing()
                 break
             if "error" in payload:
                 error = f"Last.fm API error {payload.get('error')} on page {page}: {payload.get('message')}"
@@ -944,12 +980,8 @@ def fetch_itunes_thumbnail(title: str, context: str) -> str:
         
     return None
 
-# Last.fm refuses lookups for keys without Pro. Once it says so, stop asking
-# for a while instead of spending a request on every unmatched song.
-_lastfm_lookups = {"blocked_until": 0}
-
 def lookup_metadata_lastfm(title: str, channel_artist: str) -> dict:
-    if not LASTFM_API_KEY or time.time() < _lastfm_lookups["blocked_until"]:
+    if not LASTFM_API_KEY or lastfm_refusing():
         return None
     
     queries = (
@@ -967,8 +999,7 @@ def lookup_metadata_lastfm(title: str, channel_artist: str) -> dict:
                 timeout=5,
             )
             if resp.status_code == 403 and resp.json().get("error") == LASTFM_PRO_REQUIRED:
-                _lastfm_lookups["blocked_until"] = time.time() + 6 * 3600
-                app.logger.info("[LastFM] Lookups need Last.fm Pro; pausing them for 6 hours")
+                mark_lastfm_refusing()
                 return None
             if resp.ok:
                 tracks = resp.json().get("results", {}).get("trackmatches", {}).get("track", [])
@@ -1668,7 +1699,7 @@ def require_auth(view):
 
 # ── Routes ───────────────────────────────────────────────
 
-API_VERSION = "1.4.1 (ListenBrainz Sync)"
+API_VERSION = "1.4.2 (ListenBrainz Sync)"
 
 @app.route("/", methods=["GET"])
 def index():
@@ -2268,6 +2299,8 @@ def analyze():
             "account": account or None,
             "fetched": len(new_plays),
             "error": sync_error,
+            # Tells the app to ask this account to switch to ListenBrainz.
+            "lastfm_needs_pro": source == "Last.fm" and sync_error == LASTFM_PRO_MESSAGE,
             "fetched_from": datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat() if last_ts else None,
         }
 

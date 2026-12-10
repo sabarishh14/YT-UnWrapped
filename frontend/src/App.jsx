@@ -7,7 +7,12 @@ import { auth, loginWithGoogle, logout } from './firebase.js'
 import { onAuthStateChanged } from 'firebase/auth'
 import SharedPage from './pages/SharedPage.jsx' // <--- Add this!
 
+import SyncSourceNotice from './components/SyncSourceNotice.jsx'
+
 import { apiFetch, subscribeServerStatus, wakeServer } from './api.js'
+
+const NOTICE_HIDDEN_UNTIL = 'yt_lastfm_notice_hidden_until'
+const REMIND_LATER_MS = 3 * 24 * 60 * 60 * 1000
 
 export default function App() {
   const [analysisData, setAnalysisData] = useState(null)
@@ -16,6 +21,10 @@ export default function App() {
   const [lastFmUser, setLastFmUser] = useState(null)
   // Where new plays come from now that Last.fm wants Pro to share them.
   const [listenBrainzUser, setListenBrainzUser] = useState(() => localStorage.getItem('yt_listenbrainz') || '')
+  // Set when a sync comes back saying Last.fm refused to share plays, so the
+  // notice only shows when the account's sync has actually stopped.
+  const [lastFmRefused, setLastFmRefused] = useState("") // the refused Last.fm username
+  const [noticeDismissed, setNoticeDismissed] = useState(() => Date.now() < Number(localStorage.getItem(NOTICE_HIDDEN_UNTIL) || 0))
   const [isInitializing, setIsInitializing] = useState(true)
   const [isFetchingCloud, setIsFetchingCloud] = useState(false)
   const [progressMsg, setProgressMsg] = useState('') // The one we just added
@@ -140,6 +149,7 @@ export default function App() {
             setAnalysisData(data);
             const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
             const info = data.sync_info || {};
+            if (!info.skipped) setLastFmRefused(info.lastfm_needs_pro ? (info.account || "") : "");
             let detail = '';
             if (info.skipped) detail = ' - another sync was already running';
             else if (info.error) detail = ` - ${info.error}`;
@@ -241,6 +251,7 @@ export default function App() {
 
       } else {
         // User is logged out
+        setLastFmRefused("");
         setAnalysisData(null);
         setFileName('');
         setIsInitializing(false);
@@ -271,6 +282,20 @@ export default function App() {
     localStorage.setItem('yt_listenbrainz', name)
     setListenBrainzUser(name)
     return null
+  }
+
+  const showLastFmNotice = Boolean(user && lastFmRefused && !listenBrainzUser && !noticeDismissed)
+
+  const hideLastFmNotice = (ms) => {
+    localStorage.setItem(NOTICE_HIDDEN_UNTIL, String(Date.now() + ms))
+    setNoticeDismissed(true)
+  }
+
+  // Connecting from the notice also pulls in the new plays straight away.
+  const connectFromNotice = async (name) => {
+    const err = await handleSaveListenBrainz(name)
+    if (!err) fetchCloudData(lastFmUser, true)
+    return err
   }
 
   const handleGoBack = () => setAnalysisData(null)
@@ -519,6 +544,15 @@ export default function App() {
       </main>
 
       <SyncPill waking={serverStatus === 'waking'} syncing={isSyncing} progressMsg={progressMsg} result={syncResult} />
+
+      {showLastFmNotice && (
+        <SyncSourceNotice
+          lastFmUser={lastFmRefused}
+          onConnect={connectFromNotice}
+          onLater={() => hideLastFmNotice(REMIND_LATER_MS)}
+          onNever={() => hideLastFmNotice(100 * 365 * 24 * 60 * 60 * 1000)}
+        />
+      )}
 
     </div>
   )
