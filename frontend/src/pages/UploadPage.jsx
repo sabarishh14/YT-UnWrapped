@@ -3,14 +3,27 @@ import styles from './UploadPage.module.css'
 
 import { apiFetch, wakeServer } from '../api.js'
 
-export default function UploadPage({ onAnalysisComplete, lastFmUser, onSaveLastFm, serverWaking }) {
+export default function UploadPage({ onAnalysisComplete, lastFmUser, listenBrainzUser, onSaveListenBrainz, serverWaking }) {
   const [dragOver, setDragOver] = useState(false)
   const [loading, setLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [loadingMsg, setLoadingMsg] = useState('')
   const [error, setError] = useState('')
   const [localInput, setLocalInput] = useState('')
+  const [connectError, setConnectError] = useState('')
+  const [connecting, setConnecting] = useState(false)
   const inputRef = useRef()
+
+  const connectListenBrainz = async () => {
+    const name = localInput.trim()
+    if (!name || connecting) return
+    setConnecting(true)
+    setConnectError('')
+    const err = await onSaveListenBrainz(name)
+    setConnecting(false)
+    if (err) setConnectError(err)
+    else setLocalInput('')
+  }
 
   const startProgressPolling = () => {
     const startTime = Date.now() // Track when we started to calculate speed
@@ -206,36 +219,46 @@ export default function UploadPage({ onAnalysisComplete, lastFmUser, onSaveLastF
           </div>
         </div>
 
-        {/* CARD 2: LAST.FM */}
+        {/* CARD 2: LISTENBRAINZ (Last.fm stopped sharing plays without Pro) */}
         <div className={styles.optionCard}>
           <div className={styles.optionHeader}>
-            <h2 className={styles.optionTitle}>Last.fm Sync</h2>
-            <p className={styles.optionDesc}>Connect your account to fetch your most recent scrobbles.</p>
+            <h2 className={styles.optionTitle}>ListenBrainz Sync</h2>
+            <p className={styles.optionDesc}>Free. Every song you scrobble shows up here automatically.</p>
           </div>
 
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '16px' }}>
-            {!lastFmUser ? (
+            {!listenBrainzUser ? (
               <div className={styles.setupInputRow} style={{ flexDirection: 'column' }}>
-                <input 
-                  type="text" 
-                  placeholder="Last.fm username" 
+                {lastFmUser && (
+                  <p className={styles.setupNote}>
+                    Last.fm stopped sharing plays unless you pay for Pro, so new plays now come from ListenBrainz.
+                  </p>
+                )}
+                <input
+                  type="text"
+                  placeholder="ListenBrainz username"
                   className={styles.setupInput}
                   value={localInput}
-                  onChange={e => setLocalInput(e.target.value)}
-                  onKeyDown={e => { if (e.key === 'Enter' && localInput.trim()) onSaveLastFm(localInput.trim()) }}
+                  onChange={e => { setLocalInput(e.target.value); setConnectError('') }}
+                  onKeyDown={e => { if (e.key === 'Enter') connectListenBrainz() }}
                 />
-                <button 
-                  className={styles.primaryBtn} 
+                <button
+                  className={styles.primaryBtn}
                   style={{ padding: '12px' }}
-                  onClick={() => localInput.trim() && onSaveLastFm(localInput.trim())}
-                  disabled={!localInput.trim()}
+                  onClick={connectListenBrainz}
+                  disabled={!localInput.trim() || connecting}
                 >
-                  Connect Account
+                  {connecting ? 'Checking…' : 'Connect ListenBrainz'}
                 </button>
+                {connectError && <p className={styles.setupError}>{connectError}</p>}
+                <p className={styles.setupHint}>
+                  In Pear Desktop, turn on Plugins → Scrobbler → ListenBrainz and paste your token
+                  from <a href="https://listenbrainz.org/settings/" target="_blank" rel="noreferrer">listenbrainz.org/settings</a>.
+                </p>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                <p className={styles.setupLabel}>Connected as <strong>@{lastFmUser}</strong></p>
+                <p className={styles.setupLabel}>Connected as <strong>@{listenBrainzUser}</strong></p>
                 {syncing ? (
                   <div className={styles.loadingState} style={{ padding: '10px 0' }}>
                     <div className={styles.spinner} />
@@ -246,7 +269,7 @@ export default function UploadPage({ onAnalysisComplete, lastFmUser, onSaveLastF
                     <button className={styles.syncButton} onClick={handleSync}>
                       Sync Data Now
                     </button>
-                    <button className={styles.secondaryBtn} onClick={() => onSaveLastFm('')}>
+                    <button className={styles.secondaryBtn} onClick={() => onSaveListenBrainz('')}>
                       Disconnect
                     </button>
                   </>

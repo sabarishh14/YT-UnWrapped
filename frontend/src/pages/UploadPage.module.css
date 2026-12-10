@@ -238,6 +238,33 @@
 
 .setupLabel strong { color: var(--text-primary); }
 
+.setupNote {
+  font-size: 12.5px;
+  color: #ffb347;
+  background: rgba(255, 179, 71, 0.08);
+  border: 1px solid rgba(255, 179, 71, 0.2);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  line-height: 1.5;
+}
+
+.setupError {
+  font-size: 12.5px;
+  color: #ff7070;
+  line-height: 1.5;
+}
+
+.setupHint {
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+
+.setupHint a {
+  color: var(--text-secondary);
+  text-decoration: underline;
+}
+
 /* ── Buttons ── */
 .primaryBtn {
   background: var(--text-primary);

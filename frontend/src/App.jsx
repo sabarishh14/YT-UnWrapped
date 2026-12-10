@@ -14,6 +14,8 @@ export default function App() {
   const [fileName, setFileName] = useState('')
   const [user, setUser] = useState(null) 
   const [lastFmUser, setLastFmUser] = useState(null)
+  // Where new plays come from now that Last.fm wants Pro to share them.
+  const [listenBrainzUser, setListenBrainzUser] = useState(() => localStorage.getItem('yt_listenbrainz') || '')
   const [isInitializing, setIsInitializing] = useState(true)
   const [isFetchingCloud, setIsFetchingCloud] = useState(false)
   const [progressMsg, setProgressMsg] = useState('') // The one we just added
@@ -140,8 +142,8 @@ export default function App() {
             const info = data.sync_info || {};
             let detail = '';
             if (info.skipped) detail = ' - another sync was already running';
-            else if (info.lastfm_error) detail = ` - Last.fm: ${info.lastfm_error}`;
-            else if (info.lastfm_username) detail = ` - ${info.lastfm_fetched} new from Last.fm`;
+            else if (info.error) detail = ` - ${info.error}`;
+            else if (info.source) detail = ` - ${info.fetched} new from ${info.source}`;
             setFileName(`Synced ${timeStr}${detail}`);
             showSyncResult(`Synced${detail.replace(' - ', ' · ')}`);
           });
@@ -197,6 +199,11 @@ export default function App() {
         apiFetch('/api/settings')
           .then(res => res.ok ? res.json() : null)
           .then(settings => {
+            if (settings) {
+              const lb = settings.listenbrainz_username || ''
+              localStorage.setItem('yt_listenbrainz', lb)
+              setListenBrainzUser(lb)
+            }
             if (settings?.lastfm_username) {
               localStorage.setItem('yt_lastfm', settings.lastfm_username)
               setLastFmUser(settings.lastfm_username)
@@ -248,10 +255,22 @@ export default function App() {
     setFileName(name)
   }
 
-  const handleSaveLastFm = (name) => {
-    localStorage.setItem('yt_lastfm', name)
-    setLastFmUser(name)
-    if (user) saveLastFmToServer(name)
+  // Resolves to an error message, or null once saved. The server checks the
+  // account exists, so a typo is caught here rather than as a failed sync.
+  const handleSaveListenBrainz = async (name) => {
+    try {
+      const res = await apiFetch('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({ listenbrainz_username: name })
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) return data.error || "Couldn't save that. Try again."
+    } catch {
+      return "Couldn't reach the server. Try again."
+    }
+    localStorage.setItem('yt_listenbrainz', name)
+    setListenBrainzUser(name)
+    return null
   }
 
   const handleGoBack = () => setAnalysisData(null)
@@ -480,6 +499,7 @@ export default function App() {
         onRefresh={() => user && fetchCloudData(lastFmUser, false)}
         isSyncing={isSyncing}
         lastFmUser={lastFmUser}
+        listenBrainzUser={listenBrainzUser}
       />
       
       <main style={{ flex: 1 }}>
@@ -488,7 +508,8 @@ export default function App() {
               onAnalysisComplete={handleAnalysisComplete}
               serverWaking={serverStatus === 'waking'}
               lastFmUser={lastFmUser}
-              onSaveLastFm={handleSaveLastFm} 
+              listenBrainzUser={listenBrainzUser}
+              onSaveListenBrainz={handleSaveListenBrainz}
             />
           : <DashboardPage 
               data={analysisData} 

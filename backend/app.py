@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from functools import wraps
+from urllib.parse import quote
 from flask import Flask, request, jsonify, g
 import google.auth.jwt as google_jwt
 from flask_cors import CORS
@@ -195,6 +196,9 @@ def init_db():
                     lastfm_username TEXT
                 );
             """)
+            # Last.fm stopped sharing plays without a Pro subscription
+            # (Dec 2026), so ListenBrainz is the free way to keep syncing.
+            cur.execute("ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS listenbrainz_username TEXT;")
             # Friends: a public profile with a shareable friend code, and a
             # symmetric friendship table (one row per direction).
             cur.execute("""
@@ -342,6 +346,101 @@ JUNK_ARTISTS = {
     "no copyright sounds", "ncs", "topic",
 }
 
+LASTFM_PRO_REQUIRED = 33  # Last.fm's error code when the key's owner has no Pro
+LISTENBRAINZ_API = "https://api.listenbrainz.org/1"
+LISTENBRAINZ_PAGE = 1000  # the most ListenBrainz returns per request
+
+def scrobble_record(title, artist, album, ts_unix, played_video_id=None):
+    """A play from Last.fm or ListenBrainz, shaped like a Takeout play."""
+    ts = datetime.fromtimestamp(ts_unix, tz=timezone.utc)
+    return {
+        "title": title,
+        # Last.fm plays carry no YouTube ID, so they get a stable made-up one.
+        # The "lfm_" prefix tells lookups it isn't a real video.
+        "video_id": played_video_id or "lfm_" + hashlib.md5(f"{title}{artist}".encode()).hexdigest()[:7],
+        # The exact YouTube Music track that was played, when the scrobbler
+        # sent its link (Pear Desktop does, to ListenBrainz). Kept apart from
+        # video_id, which matching later replaces with the matched song's.
+        "played_video_id": played_video_id,
+        "artist": artist,
+        "artists": [artist],
+        # The album this play actually came from. Kept apart from
+        # "album" because song details are saved per title, and the
+        # same song can be on both a single and a full album.
+        "scrobbled_album": album or None,
+        "timestamp": ts,
+        "year_month": ts.strftime("%Y-%m"),
+        "date": ts.strftime("%Y-%m-%d"),
+    }
+
+def listenbrainz_user_exists(username):
+    """True/False, or None if ListenBrainz couldn't be reached to check."""
+    try:
+        resp = requests.get(f"{LISTENBRAINZ_API}/user/{quote(username, safe='')}/listen-count", timeout=10)
+    except requests.RequestException:
+        return None
+    if resp.status_code == 404:
+        return False
+    return True if resp.ok else None
+
+def fetch_listenbrainz_listens(username, from_ts=None):
+    """Returns (records, error), like fetch_lastfm_scrobbles. Reads forward
+    in time from from_ts, oldest first, so a sync that stops early (page cap
+    or an error) carries on from the right place next time, leaving no gap."""
+    if not username:
+        return [], "no ListenBrainz username for this account"
+
+    records, error, seen = [], None, set()
+    url = f"{LISTENBRAINZ_API}/user/{quote(username, safe='')}/listens"
+    # min_ts is exclusive. Each page starts one second before the last one
+    # ended, so plays sharing that second aren't lost; `seen` drops repeats.
+    min_ts = max(int(from_ts or 0) - 1, 0)
+    page = 0
+    while page < 10:  # up to 10,000 plays per sync
+        page += 1
+        try:
+            resp = requests.get(url, params={"min_ts": min_ts, "count": LISTENBRAINZ_PAGE}, timeout=20)
+            if resp.status_code == 429 and page < 10:
+                time.sleep(min(int(resp.headers.get("X-RateLimit-Reset-In", 5)), 10))
+                continue
+            if resp.status_code == 404:
+                error = f"ListenBrainz has no user called '{username}'"
+                break
+            if not resp.ok:
+                error = f"ListenBrainz HTTP {resp.status_code}: {resp.text[:200]}"
+                app.logger.warning(error)
+                break
+            payload = resp.json().get("payload") or {}
+        except Exception as e:
+            error = f"ListenBrainz fetch failed: {type(e).__name__}: {e}"
+            app.logger.warning(error)
+            break
+
+        listens = payload.get("listens") or []
+        added = 0
+        for listen in listens:
+            m = listen.get("track_metadata") or {}
+            ts_unix = listen.get("listened_at")
+            title = (m.get("track_name") or "").strip()
+            if not ts_unix or not title or (ts_unix, title) in seen:
+                continue
+            seen.add((ts_unix, title))
+            added += 1
+            link = YOUTUBE_LINK.search((m.get("additional_info") or {}).get("origin_url") or "")
+            records.append(scrobble_record(
+                title, (m.get("artist_name") or "").strip() or "Unknown Artist",
+                m.get("release_name"), int(ts_unix), link.group(1) if link else None))
+
+        if not listens or not added:
+            break
+        newest = max(listen["listened_at"] for listen in listens)
+        if newest >= (payload.get("latest_listen_ts") or 0):
+            break
+        min_ts = newest - 1
+
+    app.logger.info(f"ListenBrainz fetch for '{username}' from_ts={from_ts}: {len(records)} plays, error={error}")
+    return records, error
+
 def fetch_lastfm_scrobbles(username, from_ts=None):
     """Returns (records, error). error is None on success, otherwise a short
     description of why the fetch stopped - previously failures here were
@@ -372,12 +471,16 @@ def fetch_lastfm_scrobbles(username, from_ts=None):
             
         try:
             resp = requests.get("https://ws.audioscrobbler.com/2.0/", params=params, timeout=10)
-            if not resp.ok:
+            if not resp.ok and resp.status_code != 403:
                 error = f"Last.fm HTTP {resp.status_code} on page {page}: {resp.text[:200]}"
                 app.logger.warning(error)
                 break
 
             payload = resp.json()
+            if payload.get("error") == LASTFM_PRO_REQUIRED:
+                error = "Last.fm now needs a Pro subscription to share your plays. Connect ListenBrainz instead (free)."
+                app.logger.warning(f"Last.fm refused '{username}': Pro required")
+                break
             if "error" in payload:
                 error = f"Last.fm API error {payload.get('error')} on page {page}: {payload.get('message')}"
                 app.logger.warning(error)
@@ -404,24 +507,8 @@ def fetch_lastfm_scrobbles(username, from_ts=None):
                 if not uts:
                     continue
                     
-                ts_unix = int(uts)
-                ts = datetime.fromtimestamp(ts_unix, tz=timezone.utc)
-                
-                vid = "lfm_" + hashlib.md5(f"{title}{artist}".encode()).hexdigest()[:7]
-                
-                new_records.append({
-                    "title": title,
-                    "video_id": vid,
-                    "artist": artist,
-                    "artists": [artist],
-                    # The album this play actually came from. Kept apart from
-                    # "album" because song details are saved per title, and the
-                    # same song can be on both a single and a full album.
-                    "scrobbled_album": (t.get("album") or {}).get("#text") or None,
-                    "timestamp": ts,
-                    "year_month": ts.strftime("%Y-%m"),
-                    "date": ts.strftime("%Y-%m-%d"),
-                })
+                new_records.append(scrobble_record(
+                    title, artist, (t.get("album") or {}).get("#text"), int(uts)))
                 
             page += 1
             time.sleep(0.1) # Be nice to the Last.fm API
@@ -578,6 +665,14 @@ def needs_album_recheck(entry, album_hint) -> bool:
         return False
     return not same_album(album_hint, entry.get("album")) and album_hint not in entry.get("album_hints", [])
 
+def needs_id_recheck(entry, played_video_id) -> bool:
+    """The play says exactly which track it was, it isn't the one we matched
+    for this title, and we haven't looked that track up yet. Remembering the
+    checked IDs stops a song played as both video and audio from flip-flopping."""
+    if not played_video_id or not isinstance(entry, dict) or not entry.get("real_video_id"):
+        return False
+    return entry["real_video_id"] != played_video_id and played_video_id not in entry.get("checked_ids", [])
+
 def cache_entry_status(title: str, entry) -> str:
     """'ok' - use as-is; 'stale' - matched by an older, looser matcher and
     fails the current title check; 'unmatched' - YouTube Music never matched
@@ -683,22 +778,26 @@ def build_match_meta(match: dict, fallback_title: str, channel_artist: str = "")
         "music_directors": music_directors, # <-- Save MDs separately!
     }
 
-def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: str = None) -> dict:
+def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: str = None,
+                    exact_id: bool = False) -> dict:
+    """exact_id: video_id is the track that was actually played (sent by the
+    scrobbler), not a guess, so it's looked up directly."""
     prior_attempts = 0
     # A Last.fm play's stored ID came from our own earlier match, not the play.
-    trust_video_id = not album_hint
+    trust_video_id = exact_id or not album_hint
     cached = ARTIST_CACHE.get(title) if isinstance(ARTIST_CACHE.get(title), dict) else None
-    album_recheck = False
+    album_recheck = id_recheck = False
     if cached:
         status = cache_entry_status(title, cached)
         album_recheck = status == "ok" and needs_album_recheck(cached, album_hint)
-        if status == "ok" and not album_recheck:
+        id_recheck = status == "ok" and exact_id and needs_id_recheck(cached, video_id)
+        if status == "ok" and not album_recheck and not id_recheck:
             return cached
         if status == "stale":
             # The record's stored video_id was taken from this wrong match,
             # so looking it up by ID would just return the wrong song again.
-            trust_video_id = False
-        elif not album_recheck:
+            trust_video_id = exact_id
+        elif status != "ok":
             prior_attempts = cached.get("_enrich_attempts", 0)
 
     clean_title = re.sub(r'(?i)\(.*?lyrical.*?\)|\[.*?official.*?\]|\(.*?audio.*?\]|\(feat\..*?\)', '', title)
@@ -709,9 +808,17 @@ def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: 
     ytm_unavailable = False
 
     try:
-        # 0. Last.fm says which album this came from, so look for that version.
-        # Otherwise the first title match wins, which is usually the single.
-        if album_hint:
+        # 0. The scrobbler sent the exact track, so there's nothing to guess.
+        if exact_id and video_id:
+            tracks = (yt_call("get_watch_playlist", videoId=video_id) or {}).get("tracks", [])
+            best_match = tracks[0] if tracks else None
+            if id_recheck and not best_match:
+                cached["checked_ids"] = cached.get("checked_ids", []) + [video_id]
+                return cached
+
+        # 0b. The scrobble says which album this came from, so look for that
+        # version. Otherwise the first title match wins, usually the single.
+        if album_hint and not best_match:
             best_match = find_track_on_album(title, album_hint)
             if not best_match:
                 results = yt_call("search", f"{clean_title} {album_hint}", filter="songs", limit=10) or []
@@ -724,7 +831,7 @@ def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: 
                 return cached
 
         # 1. Try Exact Video ID match first (Only for YouTube Takeout records)
-        if not best_match and trust_video_id and video_id and not str(video_id).startswith("lfm_"):
+        if not best_match and trust_video_id and not exact_id and video_id and not str(video_id).startswith("lfm_"):
             watch_playlist = yt_call("get_watch_playlist", videoId=video_id)
             tracks = (watch_playlist or {}).get("tracks", [])
             if tracks:
@@ -791,6 +898,8 @@ def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: 
         meta["_enrich_attempts"] = prior_attempts + 1
     if album_hint and not ytm_unavailable:
         meta["album_hints"] = (cached or {}).get("album_hints", []) + [album_hint]
+    if exact_id and not ytm_unavailable:
+        meta["checked_ids"] = (cached or {}).get("checked_ids", []) + [video_id]
     meta["match_v"] = MATCH_VERSION
 
     # Save to Database and Return
@@ -820,8 +929,12 @@ def fetch_itunes_thumbnail(title: str, context: str) -> str:
         
     return None
 
+# Last.fm refuses lookups for keys without Pro. Once it says so, stop asking
+# for a while instead of spending a request on every unmatched song.
+_lastfm_lookups = {"blocked_until": 0}
+
 def lookup_metadata_lastfm(title: str, channel_artist: str) -> dict:
-    if not LASTFM_API_KEY:
+    if not LASTFM_API_KEY or time.time() < _lastfm_lookups["blocked_until"]:
         return None
     
     queries = (
@@ -838,6 +951,10 @@ def lookup_metadata_lastfm(title: str, channel_artist: str) -> dict:
                         "format": "json", "limit": 1, **params},
                 timeout=5,
             )
+            if resp.status_code == 403 and resp.json().get("error") == LASTFM_PRO_REQUIRED:
+                _lastfm_lookups["blocked_until"] = time.time() + 6 * 3600
+                app.logger.info("[LastFM] Lookups need Last.fm Pro; pausing them for 6 hours")
+                return None
             if resp.ok:
                 tracks = resp.json().get("results", {}).get("trackmatches", {}).get("track", [])
                 if tracks:
@@ -885,11 +1002,14 @@ def enrich_artists(records: list, user_id: str) -> None:
         considered.add(title)
         entry = ARTIST_CACHE.get(title)
         album_hint = r.get("scrobbled_album")
+        played_id = r.get("played_video_id")
+        details = (r["artist"], played_id or r["video_id"], album_hint, bool(played_id))
         status = cache_entry_status(title, entry)
         if status == "retry":
-            seen[title] = (r["artist"], r["video_id"], album_hint)
-        elif status in ("stale", "unmatched") or needs_album_recheck(entry, album_hint):
-            stale[title] = (r["artist"], r["video_id"], album_hint)
+            seen[title] = details
+        elif (status in ("stale", "unmatched") or needs_album_recheck(entry, album_hint)
+              or needs_id_recheck(entry, played_id)):
+            stale[title] = details
 
     # Wrong matches and titles YouTube Music never matched are re-checked a
     # batch at a time so a single sync can't blow past the request timeout;
@@ -1482,7 +1602,7 @@ def require_auth(view):
 
 # ── Routes ───────────────────────────────────────────────
 
-API_VERSION = "1.3.0 (Search, Song Fixes & Album Credit)"
+API_VERSION = "1.4.0 (ListenBrainz Sync)"
 
 @app.route("/", methods=["GET"])
 def index():
@@ -1536,31 +1656,49 @@ def sync_in_progress(user_id):
     started = ACTIVE_SYNCS.get(user_id)
     return started is not None and time.time() - started < SYNC_LOCK_TTL
 
-def get_saved_lastfm_username(user_id):
+SYNC_ACCOUNT_FIELDS = ("lastfm_username", "listenbrainz_username")
+
+def get_sync_accounts(user_id):
+    """{"lastfm_username": ..., "listenbrainz_username": ...}, "" when unset."""
     with get_db_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT lastfm_username FROM user_settings WHERE username = %s", (user_id,))
-            row = cur.fetchone()
-            return row[0] if row and row[0] else ""
+            cur.execute("SELECT lastfm_username, listenbrainz_username FROM user_settings WHERE username = %s", (user_id,))
+            row = cur.fetchone() or (None, None)
+            return {field: value or "" for field, value in zip(SYNC_ACCOUNT_FIELDS, row)}
+
+def save_sync_account(user_id, field, value):
+    if field not in SYNC_ACCOUNT_FIELDS:
+        raise ValueError(field)
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            # field is one of the two fixed column names above, never user input
+            cur.execute(f"""
+                INSERT INTO user_settings (username, {field})
+                VALUES (%s, %s)
+                ON CONFLICT (username) DO UPDATE SET {field} = EXCLUDED.{field}
+            """, (user_id, value))
+        conn.commit()
+
+def get_saved_lastfm_username(user_id):
+    return get_sync_accounts(user_id)["lastfm_username"]
 
 def save_lastfm_username(user_id, lastfm_username):
-    with get_db_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""
-                INSERT INTO user_settings (username, lastfm_username)
-                VALUES (%s, %s)
-                ON CONFLICT (username) DO UPDATE SET lastfm_username = EXCLUDED.lastfm_username
-            """, (user_id, lastfm_username))
-        conn.commit()
+    save_sync_account(user_id, "lastfm_username", lastfm_username)
 
 @app.route("/api/settings", methods=["GET", "POST"])
 @require_auth
 def user_settings():
     if request.method == "GET":
-        return jsonify({"lastfm_username": get_saved_lastfm_username(g.user_id)})
+        return jsonify(get_sync_accounts(g.user_id))
     body = request.get_json(force=True)
-    save_lastfm_username(g.user_id, (body.get("lastfm_username") or "").strip())
-    return jsonify({"status": "success"})
+    if "listenbrainz_username" in body:
+        name = (body.get("listenbrainz_username") or "").strip()
+        if name and listenbrainz_user_exists(name) is False:
+            return jsonify({"error": f"ListenBrainz has no user called '{name}'. Check the spelling on your ListenBrainz profile."}), 404
+        save_sync_account(g.user_id, "listenbrainz_username", name)
+    if "lastfm_username" in body:
+        save_sync_account(g.user_id, "lastfm_username", (body.get("lastfm_username") or "").strip())
+    return jsonify({"status": "success", **get_sync_accounts(g.user_id)})
 
 def get_cached_dashboard(user_id):
     with get_db_connection() as conn:
@@ -2014,11 +2152,14 @@ def analyze():
 
         # Remember the Last.fm username per account, and fall back to it when
         # the browser doesn't send one (new device, cleared site data, etc).
+        # The ListenBrainz username is only ever saved from settings.
+        listenbrainz_username = ""
         if user_id:
             if lastfm_username:
                 save_lastfm_username(user_id, lastfm_username)
-            else:
-                lastfm_username = get_saved_lastfm_username(user_id)
+            accounts = get_sync_accounts(user_id)
+            lastfm_username = lastfm_username or accounts["lastfm_username"]
+            listenbrainz_username = accounts["listenbrainz_username"]
 
         # Report every stage (not just album-art enrichment, and not only for
         # full syncs) so the app can show live progress for background syncs.
@@ -2033,34 +2174,39 @@ def analyze():
         # 3. Merge Takeout into existing
         merged_records = merge_records(existing_records, takeout_records)
         
-        # 4. Fetch new Last.fm scrobbles
+        # 4. Fetch new plays from the scrobbling service: ListenBrainz when
+        # connected (free), otherwise Last.fm (needs Pro since Dec 2026).
         # NOTE: this runs even on quick_refresh - quick_refresh only skips
-        # re-parsing a Takeout upload. Last.fm is the ongoing sync mechanism
-        # between Takeout uploads, so skipping it here silently stopped new
-        # plays from ever being pulled in.
-        lfm_records = []
+        # re-parsing a Takeout upload. This is the ongoing sync between
+        # Takeout uploads, so skipping it stops new plays coming in.
+        if listenbrainz_username:
+            source, account, fetch = "ListenBrainz", listenbrainz_username, fetch_listenbrainz_listens
+        else:
+            source, account, fetch = "Last.fm", lastfm_username, fetch_lastfm_scrobbles
+        new_plays = []
         last_ts = None
-        lfm_error = None if lastfm_username else "no Last.fm username for this account"
-        if lastfm_username:
+        sync_error = None if account else "no ListenBrainz or Last.fm account connected"
+        if account:
             if merged_records:
                 now_utc = datetime.now(timezone.utc)
                 valid_records = [x for x in merged_records if x["timestamp"] <= now_utc]
                 if valid_records:
                     latest_record = max(valid_records, key=lambda x: x["timestamp"])
                     last_ts = int(latest_record["timestamp"].timestamp()) + 1
-            set_progress(user_id, "Checking Last.fm for new plays...")
-            lfm_records, lfm_error = fetch_lastfm_scrobbles(lastfm_username, from_ts=last_ts)
-            n = len(lfm_records)
-            set_progress(user_id, f"Found {n} new play{'' if n == 1 else 's'}" if n else "No new plays on Last.fm")
+            set_progress(user_id, f"Checking {source} for new plays...")
+            new_plays, sync_error = fetch(account, from_ts=last_ts)
+            n = len(new_plays)
+            set_progress(user_id, f"Found {n} new play{'' if n == 1 else 's'}" if n else f"No new plays on {source}")
         sync_info = {
-            "lastfm_username": lastfm_username or None,
+            "source": source if account else None,
+            "account": account or None,
+            "fetched": len(new_plays),
+            "error": sync_error,
             "fetched_from": datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat() if last_ts else None,
-            "lastfm_fetched": len(lfm_records),
-            "lastfm_error": lfm_error,
         }
-            
-        # 5. Merge Last.fm scrobbles
-        records = merge_records(lfm_records, merged_records)
+
+        # 5. Merge the new plays
+        records = merge_records(new_plays, merged_records)
         if not records:
             return jsonify({"error": "No valid entries found from Takeout or History."}), 400
 

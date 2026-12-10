@@ -19,7 +19,7 @@ const YTMusicIcon = () => (
   </svg>
 )
 
-export default function Navbar({ onGoBack, onClear, onLogout, fileName, onRefresh, isSyncing, lastFmUser }) {
+export default function Navbar({ onGoBack, onClear, onLogout, fileName, onRefresh, isSyncing, lastFmUser, listenBrainzUser }) {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [hiddenTracks, setHiddenTracks] = useState([]);
 
@@ -122,20 +122,24 @@ export default function Navbar({ onGoBack, onClear, onLogout, fileName, onRefres
               <h3>Cloud Sync</h3>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                  <div style={{ width: '32px', height: '32px', background: '#d51007', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white', fontWeight: 'bold', fontSize: '14px' }}>
-                    fm
+                  <div style={{ width: '32px', height: '32px', background: listenBrainzUser ? '#eb743b' : '#d51007', borderRadius: '8px', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'white', fontWeight: 'bold', fontSize: '14px' }}>
+                    {listenBrainzUser ? 'LB' : 'fm'}
                   </div>
                   <div>
-                    <p style={{ margin: 0, color: '#fff', fontSize: '15px', fontWeight: '600' }}>Last.fm</p>
+                    <p style={{ margin: 0, color: '#fff', fontSize: '15px', fontWeight: '600' }}>{listenBrainzUser ? 'ListenBrainz' : 'Last.fm'}</p>
                     <p style={{ margin: '2px 0 0 0', color: '#aaa', fontSize: '13px' }}>
-                      {lastFmUser ? `@${lastFmUser}` : 'Not connected - add it from "Add Data"'}
+                      {listenBrainzUser
+                        ? `@${listenBrainzUser}`
+                        : lastFmUser
+                          ? `@${lastFmUser} · needs Pro now. Connect ListenBrainz from "Add Data"`
+                          : 'Not connected - add ListenBrainz from "Add Data"'}
                     </p>
                   </div>
                 </div>
-                
+
                 {/* NEW: Sync Now Button added next to Connected badge */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', alignItems: 'flex-end' }}>
-                  {lastFmUser ? (
+                  {listenBrainzUser ? (
                     <span style={{ background: 'rgba(74, 222, 128, 0.1)', color: '#4ade80', padding: '4px 10px', borderRadius: '12px', fontSize: '12px', fontWeight: '700', letterSpacing: '0.5px', border: '1px solid rgba(74, 222, 128, 0.2)' }}>
                       Connected
                     </span>
