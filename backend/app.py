@@ -722,7 +722,22 @@ def needs_id_recheck(entry, played_video_id) -> bool:
     checked IDs stops a song played as both video and audio from flip-flopping."""
     if not played_video_id or not isinstance(entry, dict) or not entry.get("real_video_id"):
         return False
-    return entry["real_video_id"] != played_video_id and played_video_id not in entry.get("checked_ids", [])
+    return (entry["real_video_id"] != played_video_id
+            and played_video_id not in entry.get("checked_ids", [])
+            and (entry.get("id_misses") or {}).get(played_video_id, 0) < MAX_ID_MISSES)
+
+MAX_ID_MISSES = 3  # give up on a played video that never looks up after this
+
+def note_id_lookup(entry, video_id, found):
+    """Remember looking up the played video: once it works it's never needed
+    again, but a failure (often a passing YouTube hiccup on the server) is
+    tried again on later syncs, a few times at most."""
+    if found:
+        entry["checked_ids"] = list(dict.fromkeys(entry.get("checked_ids", []) + [video_id]))
+    else:
+        misses = dict(entry.get("id_misses") or {})
+        misses[video_id] = misses.get(video_id, 0) + 1
+        entry["id_misses"] = misses
 
 def cache_entry_status(title: str, entry) -> str:
     """'ok' - use as-is; 'stale' - matched by an older, looser matcher and
@@ -857,14 +872,23 @@ def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: 
     best_match = None
     meta = None
     ytm_unavailable = False
+    exact_found = False
 
     try:
         # 0. The scrobbler sent the exact track, so there's nothing to guess.
+        # resolve_video_track, because the watch playlist alone often fails
+        # from the server's IP (it did for the first ListenBrainz plays).
         if exact_id and video_id:
-            tracks = (yt_call("get_watch_playlist", videoId=video_id) or {}).get("tracks", [])
-            best_match = tracks[0] if tracks else None
+            best_match = resolve_video_track(video_id)
+            if best_match and not best_match.get("album") and album_hint:
+                # Found the song but not its album: the album it was played
+                # from has this exact video, with the album details.
+                on_album = find_track_on_album(title, album_hint)
+                if on_album and on_album.get("videoId") == video_id:
+                    best_match = on_album
+            exact_found = bool(best_match)
             if id_recheck and not best_match:
-                cached["checked_ids"] = cached.get("checked_ids", []) + [video_id]
+                note_id_lookup(cached, video_id, False)
                 return cached
 
         # 0b. The scrobble says which album this came from, so look for that
@@ -950,7 +974,10 @@ def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: 
     if album_hint and not ytm_unavailable:
         meta["album_hints"] = (cached or {}).get("album_hints", []) + [album_hint]
     if exact_id and not ytm_unavailable:
-        meta["checked_ids"] = (cached or {}).get("checked_ids", []) + [video_id]
+        for key in ("checked_ids", "id_misses"):
+            if (cached or {}).get(key):
+                meta[key] = cached[key]
+        note_id_lookup(meta, video_id, exact_found)
     meta["match_v"] = MATCH_VERSION
 
     # Save to Database and Return
@@ -1699,7 +1726,7 @@ def require_auth(view):
 
 # ── Routes ───────────────────────────────────────────────
 
-API_VERSION = "1.4.2 (ListenBrainz Sync)"
+API_VERSION = "1.4.3 (ListenBrainz Sync)"
 
 @app.route("/", methods=["GET"])
 def index():
