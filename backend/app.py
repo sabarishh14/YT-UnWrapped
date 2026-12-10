@@ -8,6 +8,7 @@ import requests
 import hashlib
 import uuid # <--- NEW: For generating secure share links
 import secrets
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -373,6 +374,19 @@ def scrobble_record(title, artist, album, ts_unix, played_video_id=None):
         "date": ts.strftime("%Y-%m-%d"),
     }
 
+def play_start(listened_at, info):
+    """When the song started. Pear Desktop stamps a play when it scrobbles it,
+    halfway through the song (4 minutes at most), not when it began like
+    Takeout and most scrobblers. Left alone, the same play from Takeout and
+    ListenBrainz lands minutes apart and counts twice."""
+    try:
+        duration = int(info.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0
+    if duration > 0 and str(info.get("submission_client") or "").endswith("Desktop App - Scrobbler Plugin"):
+        return int(listened_at) - min(-(-duration // 2), 240)
+    return int(listened_at)
+
 def listenbrainz_user_exists(username):
     """True/False, or None if ListenBrainz couldn't be reached to check."""
     try:
@@ -426,10 +440,11 @@ def fetch_listenbrainz_listens(username, from_ts=None):
                 continue
             seen.add((ts_unix, title))
             added += 1
-            link = YOUTUBE_LINK.search((m.get("additional_info") or {}).get("origin_url") or "")
+            info = m.get("additional_info") or {}
+            link = YOUTUBE_LINK.search(info.get("origin_url") or "")
             records.append(scrobble_record(
                 title, (m.get("artist_name") or "").strip() or "Unknown Artist",
-                m.get("release_name"), int(ts_unix), link.group(1) if link else None))
+                m.get("release_name"), play_start(ts_unix, info), link.group(1) if link else None))
 
         if not listens or not added:
             break
@@ -1168,14 +1183,65 @@ def save_history(username, records):
     except Exception as e:
         app.logger.error(f"DB History save error: {e}")
 
+SAME_PLAY_WINDOW = 180  # seconds
+
+def _real_video_ids(r):
+    return {v for v in (r.get("played_video_id"), r.get("video_id")) if v and not str(v).startswith("lfm_")}
+
+def _minute_key(r):
+    return f"{r['title']}_{r['timestamp'].strftime('%Y%m%d%H%M')}"
+
 def merge_records(existing, new_records):
-    # Deduplicate by Title + Minute played
-    seen = {f"{r['title']}_{r['timestamp'].strftime('%Y%m%d%H%M')}": True for r in existing}
-    merged = list(existing)
+    """existing plus the plays in new_records we don't already have."""
+    # 1. Same title in the same minute is the same play.
+    used = set()  # existing plays that already matched a new one
+    slots_by_key = defaultdict(list)
+    for i, r in enumerate(existing):
+        slots_by_key[_minute_key(r)].append(i)
+    candidates = []
     for r in new_records:
-        key = f"{r['title']}_{r['timestamp'].strftime('%Y%m%d%H%M')}"
-        if key not in seen:
-            seen[key] = True
+        slots = slots_by_key.get(_minute_key(r))
+        if slots is None:
+            candidates.append(r)
+            continue
+        free = next((i for i in slots if i not in used), None)
+        if free is not None:
+            used.add(free)
+
+    # 2. Takeout and a scrobbler can name the same play differently (video
+    # title vs. another-language title) and time it a little apart, so the
+    # same video within a few minutes is one play too. Closest pairs match
+    # first and each existing play matches only once, so a song on repeat
+    # still counts every time.
+    times_by_id = defaultdict(list)  # video ID -> sorted [(unix time, index)]
+    for i, r in enumerate(existing):
+        for vid in _real_video_ids(r):
+            times_by_id[vid].append((r["timestamp"].timestamp(), i))
+    for plays in times_by_id.values():
+        plays.sort()
+    pairs = []
+    for n, r in enumerate(candidates):
+        t = r["timestamp"].timestamp()
+        for vid in _real_video_ids(r):
+            plays = times_by_id.get(vid)
+            if not plays:
+                continue
+            k = bisect_left(plays, (t - SAME_PLAY_WINDOW, -1))
+            while k < len(plays) and plays[k][0] <= t + SAME_PLAY_WINDOW:
+                pairs.append((abs(plays[k][0] - t), n, plays[k][1]))
+                k += 1
+    duplicate = set()
+    for _, n, i in sorted(pairs):
+        if n not in duplicate and i not in used:
+            duplicate.add(n)
+            used.add(i)
+
+    merged = list(existing)
+    seen = set(slots_by_key)
+    for n, r in enumerate(candidates):
+        key = _minute_key(r)
+        if n not in duplicate and key not in seen:
+            seen.add(key)
             merged.append(r)
     merged.sort(key=lambda x: x["timestamp"])
     return merged
@@ -1602,7 +1668,7 @@ def require_auth(view):
 
 # ── Routes ───────────────────────────────────────────────
 
-API_VERSION = "1.4.0 (ListenBrainz Sync)"
+API_VERSION = "1.4.1 (ListenBrainz Sync)"
 
 @app.route("/", methods=["GET"])
 def index():
@@ -2205,8 +2271,10 @@ def analyze():
             "fetched_from": datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat() if last_ts else None,
         }
 
-        # 5. Merge the new plays
-        records = merge_records(new_plays, merged_records)
+        # 5. Merge the new plays. Saved plays go first so a play we already
+        # have drops the new copy: dropping the saved one would leave both in
+        # the database, where they'd show up twice on the next sync.
+        records = merge_records(merged_records, new_plays)
         if not records:
             return jsonify({"error": "No valid entries found from Takeout or History."}), 400
 
