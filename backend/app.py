@@ -228,6 +228,17 @@ def init_db():
                     PRIMARY KEY (username, title)
                 );
             """)
+            # Which album a single later came out on (see find_single_album).
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS single_albums (
+                    title TEXT,
+                    single TEXT,
+                    album TEXT,
+                    image TEXT,
+                    checked DOUBLE PRECISION,
+                    PRIMARY KEY (title, single)
+                );
+            """)
         conn.commit()
 
 app.logger.info(f"Proxy configured for YT Music: {bool(PROXY_URL)}")
@@ -614,6 +625,7 @@ def initialize_setup():
     if not _app_initialized:
         init_db()
         load_cache()
+        load_single_albums()
         _app_initialized = True
 # ---------------------------
 
@@ -761,14 +773,15 @@ _albums_by_id = {}
 _album_ids_by_name = {}
 
 def get_album_cached(browse_id):
-    if browse_id not in _albums_by_id:
+    album = _albums_by_id.get(browse_id)
+    if album is None:
         album = yt_call("get_album", browse_id)
         if album is None:
             return {}
         if len(_albums_by_id) >= 200:
             _albums_by_id.clear()
         _albums_by_id[browse_id] = album
-    return _albums_by_id[browse_id]
+    return album
 
 def find_track_on_album(title, album_name):
     """This song as it appears on the named album, ready for build_match_meta,
@@ -843,6 +856,258 @@ def build_match_meta(match: dict, fallback_title: str, channel_artist: str = "")
         "real_video_id": match.get('videoId'),
         "music_directors": music_directors, # <-- Save MDs separately!
     }
+
+# ── Singles that later came out on an album ──────────────
+# Film songs usually come out one by one as singles, each its own "album" on
+# YouTube Music, before the soundtrack does. Plays of the single belong with
+# the soundtrack once it exists, or one album is scattered over a dozen rows.
+
+FROM_FILM = re.compile(r'[(\[]\s*from\s+["“”\'‘’]?(.+?)["“”\'‘’]?\s*[)\]]', re.IGNORECASE)
+COMPILATION = re.compile(
+    r"\b(best of|the best|hits?|superhits?|greatest|collections?|essentials?|jukebox|top \d+|anthology|anthems?"
+    r"|compilation|playlist|mixtape|mashup|love songs|melod(?:y|ies)|evergreen|classics|party|birthday"
+    r"|vol(?:ume)?\.? ?\d+|years of|trending|vibes?|chartbusters?|specials?)\b", re.IGNORECASE)
+# A single and an album track with different ones of these in brackets aren't
+# the same recording ("Vaama Vaama (Airport Version)").
+VERSION_WORDS = {"remix", "reprise", "unplugged", "acoustic", "instrumental", "karaoke", "live", "lofi", "lo",
+                 "slowed", "reverb", "extended", "version", "sad", "female", "male", "duet", "mix", "theme"}
+LANGUAGES = {"tamil", "telugu", "hindi", "malayalam", "kannada", "bengali", "marathi", "punjabi"}
+SPECIAL_EDITION = re.compile(r"\b(deluxe|extended|bonus|expanded|special)\b", re.IGNORECASE)
+
+def film_name(title) -> str:
+    """"karuppu" for 'Verappa (From "Karuppu")', else ""."""
+    m = FROM_FILM.search(title or "")
+    return _album_core(m.group(1)) if m else ""
+
+def _same_film(a, b) -> bool:
+    return bool(a and b) and (a == b or a.startswith(b + " ") or b.startswith(a + " "))
+
+def _versions(title) -> set:
+    inside = " ".join(re.findall(r"[(\[](.*?)[)\]]", FROM_FILM.sub(" ", title or "")))
+    return set(re.findall(r"[a-z]+", inside.lower())) & VERSION_WORDS
+
+def _languages(*texts) -> set:
+    return set(re.findall(r"[a-z]+", " ".join(t or "" for t in texts).lower())) & LANGUAGES
+
+def _song_words(title) -> list:
+    """Title words, without a language ("Hukum - Tamil" is "Hukum" on Jailer)."""
+    words = _title_words(title)
+    return [w for w in words if w not in LANGUAGES] or words
+
+def _language_rank(single: set, album: set):
+    """0 - right language; higher - less sure; None - another language's
+    soundtrack. An unmarked soundtrack is taken as fine for "(Tamil)" only:
+    for "(Telugu)" it's usually the original the Telugu one was dubbed from."""
+    if single:
+        return 0 if single & album else 1 if not album and "tamil" in single else None
+    return 2 if album else 0
+
+def named_after_song(title, album) -> bool:
+    """Is this "album" just the song's own name, as a single's is?"""
+    words = _title_words(re.sub(r"\s*-\s*single$", "", album or "", flags=re.IGNORECASE))
+    return bool(words) and words == _title_words(title)
+
+def _people(x) -> list:
+    return [a["name"] for a in x.get("artists") or [] if a.get("name")]
+
+def _shares_artist(artists, people) -> bool:
+    """By whole words, so "Anirudh" is "Anirudh Ravichander" but "Sia" isn't
+    "Asia"."""
+    def words(names):
+        return [set(re.sub(r"[.,]", "", n.lower()).split()) for n in names]
+    return any(a and b and (a <= b or b <= a) for a in words(artists) for b in words(people))
+
+class LookupFailed(Exception):
+    """YouTube Music couldn't answer this time, which isn't a "no"."""
+
+def search_or_fail(query, **kwargs):
+    found = yt_call("search", query, **kwargs)
+    if found is None:
+        raise LookupFailed(query)
+    return found
+
+_film_albums = {}
+
+def albums_of_film(film, artist):
+    key = (film, artist)
+    if key not in _film_albums:
+        for query in (f"{film} {artist}", film):
+            ids = [a["browseId"] for a in search_or_fail(query, filter="albums", limit=10)
+                   if a.get("browseId") and _same_film(_album_core(a.get("title")), film) and a.get("type") != "Single"]
+            if ids:
+                break
+        if len(_film_albums) >= 500:
+            _film_albums.clear()
+        _film_albums[key] = ids
+    return _film_albums[key]
+
+def find_single_album(title, artists, single, length=None):
+    """The album a single later came out on, as {"album", "image"}, or None.
+    Raises LookupFailed or YTMusicUnavailable. YouTube Music's song search
+    hides the album's copy of a song that's also a single, so the film's
+    soundtrack is looked up by name and its track list checked."""
+    words = _song_words(title)
+    artists = [a for a in artists if a and not is_junk(a)] or [""]
+    clean = re.sub(r"\(.*?\)|\[.*?\]", "", title).strip()
+    results = [r for r in search_or_fail(f"{clean} {artists[0]}", filter="songs", limit=20)
+               if _song_words(r.get("title")) == words and (r.get("album") or {}).get("id")]
+
+    failed = False
+    released = next((r for r in results if r["album"]["name"] == single), None)
+    if released:
+        release = get_album_cached(released["album"]["id"])
+        failed = not release
+        if release.get("type") not in (None, "Single"):
+            return None  # a real album that shares its title track's name
+        length = released.get("duration_seconds") or length
+
+    ours = [r for r in results if _shares_artist(artists, _people(r))]
+    own_film = film_name(title) or film_name(single)
+    listed = [f for f in dict.fromkeys(film_name(r["title"]) for r in ours) if f]
+    if own_film:
+        # A film can be renamed after its singles come out, and YouTube Music
+        # then lists the same song under the new name only.
+        films = [own_film] + ([] if any(_same_film(f, own_film) for f in listed) else listed)
+    else:
+        films = listed
+    hits = [r["album"] for r in ours if r["album"]["name"] != single and not COMPILATION.search(r["album"]["name"] or "")]
+    # A dubbed soundtrack turned up, so its original is worth a look too.
+    originals = [re.sub(r"\s+", " ", re.sub("|".join(LANGUAGES), " ", _album_core(h["name"]))).strip()
+                 for h in hits if not films and _languages(h["name"])]
+    browse_ids = [b for f in films + originals if f for b in albums_of_film(f, artists[0])]
+    browse_ids += [h["id"] for h in hits]
+
+    featured = [f.strip().lower() for f in re.findall(r"[(\[](?:feat|ft)\.?\s+(.+?)[)\]]", title, re.IGNORECASE)]
+    single_langs = _languages(title, single)
+    found = []
+    for browse_id in list(dict.fromkeys(browse_ids))[:8]:
+        album = get_album_cached(browse_id)
+        failed = failed or not album
+        name, core = album.get("title") or "", _album_core(album.get("title"))
+        track = next((t for t in album.get("tracks") or [] if _song_words(t.get("title")) == words
+                      and _versions(t.get("title")) == _versions(title)), None)
+        if not track or name == single or album.get("type") not in ("Album", "EP"):
+            continue
+        track_film = film_name(track.get("title"))
+        if track_film and not _same_film(track_film, core):
+            continue  # a compilation of songs from several films
+        langs = _languages(name, track.get("title"))
+        language = _language_rank(single_langs, langs)
+        if language is None:
+            continue
+        people = _people(track) + _people(album)
+        gap = abs(track["duration_seconds"] - length) if length and track.get("duration_seconds") else None
+        if _same_film(own_film, core):
+            # Same song name, same film: only a score's short cue could differ.
+            if (gap or 0) > 40:
+                continue
+        elif any(_same_film(f, core) for f in films + [track_film]):
+            # The film is only a guess, and one singer can have two songs
+            # called "Uyire", so it has to be the same recording.
+            if not _shares_artist(artists, people) or gap is None or gap > 3:
+                continue
+        elif (films or album["type"] != "Album" or gap is None or gap > 3 or COMPILATION.search(name)
+                or len({f for f in (film_name(t.get("title")) for t in album["tracks"]) if f}) > 1
+                or not _shares_artist(artists[:1], _people(album))
+                or not all(f in " ".join(people + [track["title"]]).lower() for f in featured)):
+            continue  # no film name to go by, so everything else has to fit
+        found.append(((language, bool(films) and core not in films, (gap or 0) > 3, bool(SPECIAL_EDITION.search(name)),
+                       album["type"] != "Album", int(album.get("year") or 9999)),
+                      frozenset(langs), name, album_cover(album)))
+    if found:
+        best = min(found, key=lambda f: f[0])
+        # With only dubbed soundtracks, there's no telling which one it was.
+        if best[0][0] < 2 or len({langs for _, langs, _, _ in found}) == 1:
+            return {"album": best[2], "image": best[3]}
+    elif failed:
+        raise LookupFailed(title)
+    return None
+
+# (song title, the single's own "album") -> {"album", "image", "checked"};
+# "album" is None while the single isn't on one.
+SINGLE_ALBUMS = {}
+SINGLE_RECHECK_NEW = 3 * 86400   # soundtracks mostly follow their singles within weeks,
+SINGLE_RECHECK_OLD = 30 * 86400  # so ones you still play are checked more often
+_singles_lock = threading.Lock()
+
+def load_single_albums():
+    if not DATABASE_URL: return
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT title, single, album, image, checked FROM single_albums")
+                for title, single, album, image, checked in cur.fetchall():
+                    SINGLE_ALBUMS[(title, single)] = {"album": album, "image": image, "checked": checked}
+    except Exception as e:
+        app.logger.warning(f"Could not load the singles' albums: {e}")
+
+def save_single_albums(keys):
+    if not keys or not DATABASE_URL: return
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                execute_values(cur, """
+                    INSERT INTO single_albums (title, single, album, image, checked) VALUES %s
+                    ON CONFLICT (title, single) DO UPDATE
+                    SET album = EXCLUDED.album, image = EXCLUDED.image, checked = EXCLUDED.checked
+                """, [(*k, *(SINGLE_ALBUMS[k][f] for f in ("album", "image", "checked"))) for k in keys])
+            conn.commit()
+    except Exception as e:
+        app.logger.error(f"Could not save the singles' albums: {e}")
+
+def single_needs_check(key, last_played) -> bool:
+    known = SINGLE_ALBUMS.get(key)
+    if not known:
+        return True
+    still_played = (datetime.now(timezone.utc) - last_played).days < 60
+    return not known["album"] and time.time() - known["checked"] > (
+        SINGLE_RECHECK_NEW if still_played else SINGLE_RECHECK_OLD)
+
+def check_single(single):
+    key, artists, length = single["key"], single["artists"], single["duration"]
+    try:
+        found = find_single_album(key[0], artists, key[1], length)
+    except LookupFailed:
+        return None  # not saved, so the next sync tries again
+    SINGLE_ALBUMS[key] = {**(found or {"album": None, "image": None}), "checked": time.time()}
+    return key
+
+def check_singles_in_background(singles):
+    """Look for the albums of singles in plays just synced. The first run has
+    hundreds to check, so the sync doesn't wait: the plays move next sync."""
+    due = [s for s in singles if single_needs_check(s["key"], s["played"])]
+    if not due or not _singles_lock.acquire(blocking=False):
+        return None
+    due.sort(key=lambda s: s["played"], reverse=True)
+
+    def run():
+        done = moved = 0
+        try:
+            # A soundtrack may be out, or have more songs, since last time.
+            _film_albums.clear()
+            _albums_by_id.clear()
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                for i in range(0, len(due), 20):
+                    keys = [k for k in executor.map(check_single, due[i:i + 20]) if k]
+                    save_single_albums(keys)
+                    done += len(keys)
+                    moved += sum(1 for k in keys if SINGLE_ALBUMS[k]["album"])
+        except YTMusicUnavailable:
+            pass  # the rest are still due on the next sync
+        except Exception as e:
+            app.logger.error(f"Checking singles failed: {e}", exc_info=True)
+        finally:
+            _singles_lock.release()
+            app.logger.info(f"Checked {done} of {len(due)} singles: {moved} are now on an album")
+
+    app.logger.info(f"Checking {len(due)} singles for a later album...")
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+def album_cover(album):
+    images = album.get("thumbnails") or []
+    return re.sub(r'=w\d+-h\d+.*', '=w1080-h1080', images[-1]["url"]) if images else None
 
 def lookup_metadata(title: str, channel_artist: str, video_id: str, album_hint: str = None,
                     exact_id: bool = False) -> dict:
@@ -1061,7 +1326,9 @@ def load_track_overrides(user_id):
         app.logger.error(f"Could not load song corrections: {e}")
         return {}
 
-def enrich_artists(records: list, user_id: str) -> None:
+def enrich_artists(records: list, user_id: str) -> list:
+    """Fill in every play's details. Returns the singles among them, for
+    check_singles_in_background."""
     overrides = load_track_overrides(user_id)
     seen, stale = {}, {}
     considered = set(overrides)
@@ -1116,6 +1383,7 @@ def enrich_artists(records: list, user_id: str) -> None:
 
     set_progress(user_id, "Saving your plays...")
 
+    singles, is_single = {}, {}
     for r in records:
         override = overrides.get(r["title"])
         meta = override or ARTIST_CACHE.get(r["title"], {"artist": r["artist"]})
@@ -1149,7 +1417,26 @@ def enrich_artists(records: list, user_id: str) -> None:
             
         # Trust YT Music's high-res thumbnails first, fallback to Last.fm if YT fails
         r["image"]      = meta.get("image") or r.get("image")
-    
+
+        # --- 3. A single that's since come out on an album belongs there ---
+        if override and override.get("album"):
+            continue  # picked by hand
+        key = (r["title"], r["album"])
+        if key not in is_single:
+            is_single[key] = named_after_song(*key)
+        if is_single[key] and (key not in singles or r["timestamp"] > singles[key]["played"]):
+            singles[key] = {"key": key, "artists": r["artists"], "duration": r["duration"], "played": r["timestamp"]}
+        moved = SINGLE_ALBUMS.get(key)
+        if moved and moved["album"]:
+            r["album"] = moved["album"]
+        else:
+            # Already on the album, but the cover we have may be the single's.
+            moved = SINGLE_ALBUMS.get((r["title"], meta.get("album")))
+        if moved and moved["album"] == r["album"] and moved["image"]:
+            r["image"] = moved["image"]
+
+    return list(singles.values())
+
 # ── Parsing ──────────────────────────────────────────────
 
 def extract_video_id(url):
@@ -1726,7 +2013,7 @@ def require_auth(view):
 
 # ── Routes ───────────────────────────────────────────────
 
-API_VERSION = "1.4.3 (ListenBrainz Sync)"
+API_VERSION = "1.5.0 (Singles Join Their Album)"
 
 @app.route("/", methods=["GET"])
 def index():
@@ -2353,7 +2640,7 @@ def analyze():
         # ARTIST_CACHE, so this stays cheap on a quick_refresh where nothing
         # new came in - but it's what actually persists newly-synced
         # Last.fm plays, so it can't be skipped.
-        enrich_artists(records, user_id)
+        singles = enrich_artists(records, user_id)
         if user_id:
             save_history(user_id, records)
 
@@ -2512,6 +2799,7 @@ def analyze():
                     """, (user_id, json.dumps(response_payload)))
                 conn.commit()
 
+        check_singles_in_background(singles)
         return jsonify({**response_payload, "sync_info": sync_info})
 
     except Exception as e:
