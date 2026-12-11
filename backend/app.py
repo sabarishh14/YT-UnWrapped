@@ -584,8 +584,6 @@ def fetch_lastfm_scrobbles(username, from_ts=None):
     return new_records, error
 
 def load_cache():
-    global ARTIST_CACHE
-    ARTIST_CACHE = {}
     if not DATABASE_URL: return
     try:
         with get_db_connection() as conn:
@@ -618,15 +616,21 @@ def save_cache():
 # --- LAZY INITIALIZATION ---
 # This ensures Turso only connects AFTER Gunicorn has fully booted
 _app_initialized = False
+_init_lock = threading.Lock()
 
 @app.before_request
 def initialize_setup():
+    """Opening the app sends several requests at once. Only the first sets up;
+    the rest wait, or a sync could start on a half-loaded cache."""
     global _app_initialized
-    if not _app_initialized:
-        init_db()
-        load_cache()
-        load_single_albums()
-        _app_initialized = True
+    if _app_initialized:
+        return
+    with _init_lock:
+        if not _app_initialized:
+            init_db()
+            load_cache()
+            load_single_albums()
+            _app_initialized = True
 # ---------------------------
 
 # ── Helpers ──────────────────────────────────────────────
@@ -2013,7 +2017,7 @@ def require_auth(view):
 
 # ── Routes ───────────────────────────────────────────────
 
-API_VERSION = "1.5.0 (Singles Join Their Album)"
+API_VERSION = "1.5.1 (Singles Join Their Album)"
 
 @app.route("/", methods=["GET"])
 def index():
